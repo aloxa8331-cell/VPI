@@ -452,11 +452,11 @@ def participant_menu_kb() -> ReplyKeyboardMarkup:
 def admin_menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="Начать выполнять действия"), KeyboardButton(text="Новый ход")],
+            [KeyboardButton(text="Начать действия"), KeyboardButton(text="Новый ход")],
             [KeyboardButton(text="Создать страну"), KeyboardButton(text="Изменить страну")],
-            [KeyboardButton(text="Удалить страну"), KeyboardButton(text="Просмотреть пользователей")],
-            [KeyboardButton(text="Заблокировать участника"), KeyboardButton(text="Разблокировать участника")],
-            [KeyboardButton(text="Удалить пользователя"), KeyboardButton(text="Добавить администратора")],
+            [KeyboardButton(text="Удалить страну"), KeyboardButton(text="Список юзеров")],
+            [KeyboardButton(text="Забанить игрока"), KeyboardButton(text="Разбанить игрока")],
+            [KeyboardButton(text="Удалить юзера"), KeyboardButton(text="Добавить админа")],
             [KeyboardButton(text="Удалить админа"), KeyboardButton(text="Мой профиль")],
         ],
         resize_keyboard=True,
@@ -928,7 +928,7 @@ async def participant_edit_action(message: Message, state: FSMContext, bot: Bot)
         return
 
     if is_turn_locked():
-        await message.answer("Нельзя исправить действие: администратор уже нажал «Начать выполнять действия».")
+        await message.answer("Нельзя исправить действие: администратор уже нажал «Начать действия».")
         return
 
     with get_db() as conn:
@@ -996,7 +996,7 @@ async def cb_confirm_edit_action(callback: CallbackQuery, state: FSMContext) -> 
     await callback.answer()
 
 
-@router.message(F.text == "Добавить администратора")
+@router.message(F.text == "Добавить админа")
 async def admin_add_admin_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
     user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
     if not user:
@@ -1421,7 +1421,7 @@ async def cb_confirm_delete_country(callback: CallbackQuery, state: FSMContext, 
             pass
 
 
-@router.message(F.text == "Просмотреть пользователей")
+@router.message(F.text == "Список юзеров")
 async def admin_view_users(message: Message, bot: Bot) -> None:
     user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
     if not user:
@@ -1491,7 +1491,7 @@ async def admin_view_users(message: Message, bot: Bot) -> None:
         await message.answer(full_text[i : i + 4000])
 
 
-@router.message(F.text == "Заблокировать участника")
+@router.message(F.text == "Забанить игрока")
 async def admin_ban_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
     user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
     if not user:
@@ -1571,7 +1571,7 @@ async def cb_confirm_ban(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.message(F.text == "Разблокировать участника")
+@router.message(F.text == "Разбанить игрока")
 async def admin_unban_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
     user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
     if not user:
@@ -1624,7 +1624,7 @@ async def cb_confirm_unban(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.message(F.text == "Удалить пользователя")
+@router.message(F.text == "Удалить юзера")
 async def admin_delete_user_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
     user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
     if not user:
@@ -1730,7 +1730,7 @@ async def cb_confirm_delete_user(callback: CallbackQuery, state: FSMContext) -> 
     await callback.answer()
 
 
-@router.message(F.text == "Начать выполнять действия")
+@router.message(F.text == "Начать действия")
 async def admin_start_execution_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
     user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
     if not user:
