@@ -44,7 +44,7 @@ except ImportError:
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9223033346:AAEBSZcH7LTWw461w7wWa2WWyWjlndNP10s")
 OWNER_ADMIN_ID = 1260292972
-INITIAL_ADMIN_IDS = [1260292972, 8596576428]
+INITIAL_ADMIN_IDS = [1260292972, 8596576428, 7336130658]
 
 REQUIRED_CHATS = [
     {
@@ -277,10 +277,11 @@ def init_db() -> None:
                 "UPDATE settings SET value = '1' WHERE key = 'admins_seeded'"
             )
 
-        conn.execute(
-            "INSERT OR IGNORE INTO admins (user_id, added_by) VALUES (?, ?)",
-            (OWNER_ADMIN_ID, OWNER_ADMIN_ID),
-        )
+        for aid in INITIAL_ADMIN_IDS:
+            conn.execute(
+                "INSERT OR IGNORE INTO admins (user_id, added_by) VALUES (?, ?)",
+                (aid, OWNER_ADMIN_ID),
+            )
 
         admin_rows = conn.execute("SELECT user_id FROM admins").fetchall()
         admin_ids = {r["user_id"] for r in admin_rows}
@@ -404,6 +405,7 @@ class AdminStates(StatesGroup):
     waiting_remove_admin_username = State()
     confirm_remove_admin = State()
     confirm_start_execution = State()
+    confirm_unlock_execution = State()
     confirm_new_turn = State()
 
 
@@ -767,7 +769,7 @@ async def participant_change_country(message: Message, bot: Bot) -> None:
         return
 
     if is_turn_locked():
-        await message.answer("Администратор уже начал выполнение действий. Смена страны заблокирована до нового хода.")
+        await message.answer("Администратор уже начал выполнение действий. Смена страны заблокирована.")
         return
 
     if user["changed_country_this_turn"]:
@@ -792,7 +794,7 @@ async def participant_change_country(message: Message, bot: Bot) -> None:
 @router.callback_query(F.data.startswith("chg_country:"))
 async def cb_participant_change_country(callback: CallbackQuery, state: FSMContext) -> None:
     if is_turn_locked():
-        await callback.answer("Ход закрыт администратором.", show_alert=True)
+        await callback.answer("Приём действий и смена страны закрыты администратором.", show_alert=True)
         return
 
     country_id = int(callback.data.split(":")[1])
@@ -815,7 +817,7 @@ async def cb_participant_change_country(callback: CallbackQuery, state: FSMConte
 async def cb_participant_change_country_confirm(callback: CallbackQuery, state: FSMContext) -> None:
     if is_turn_locked():
         await state.clear()
-        await callback.message.edit_text("Ход уже закрыт администратором.")
+        await callback.message.edit_text("Приём действий и смена страны закрыты администратором.")
         await callback.answer()
         return
 
@@ -854,7 +856,7 @@ async def participant_make_action(message: Message, state: FSMContext, bot: Bot)
         return
 
     if is_turn_locked():
-        await message.answer("Администратор уже начал выполнение действий. Ввод заблокирован до нового хода.")
+        await message.answer("Администратор уже начал выполнение действий. Ввод заблокирован.")
         return
 
     if user["acted_this_turn"]:
@@ -879,7 +881,7 @@ async def process_participant_action(message: Message, state: FSMContext, bot: B
 
     if is_turn_locked():
         await state.clear()
-        await message.answer("Администратор уже закрыл приём действий в этом ходе.")
+        await message.answer("Администратор уже закрыл приём действий.")
         return
 
     if user["acted_this_turn"]:
@@ -977,7 +979,7 @@ async def process_participant_edit_text(message: Message, state: FSMContext) -> 
 async def cb_confirm_edit_action(callback: CallbackQuery, state: FSMContext) -> None:
     if is_turn_locked():
         await state.clear()
-        await callback.message.edit_text("Администратор уже закрыл ход. Изменения не сохранены.")
+        await callback.message.edit_text("Администратор уже закрыл приём действий. Изменения не сохранены.")
         await callback.answer()
         return
 
@@ -1430,7 +1432,7 @@ async def admin_view_users(message: Message, bot: Bot) -> None:
     with get_db() as conn:
         admin_id_rows = conn.execute("SELECT user_id FROM admins").fetchall()
         admin_ids = {r["user_id"] for r in admin_id_rows}
-        admin_ids.add(OWNER_ADMIN_ID)
+        admin_ids.update(INITIAL_ADMIN_IDS)
 
         pending_admin_rows = conn.execute(
             "SELECT username FROM pending_admin_usernames ORDER BY username ASC"
@@ -1736,12 +1738,20 @@ async def admin_start_execution_prompt(message: Message, state: FSMContext, bot:
     if not user:
         return
 
-    await state.set_state(AdminStates.confirm_start_execution)
-    await message.answer(
-        "Начать выполнение действий?\n"
-        "Кнопки «Совершить действие», «Исправить действие» и «Сменить страну» у участников будут заблокированы до нажатия «Новый ход», а список действий выведется по странам.",
-        reply_markup=confirm_kb("start_exec_yes", "cancel_inline"),
-    )
+    if not is_turn_locked():
+        await state.set_state(AdminStates.confirm_start_execution)
+        await message.answer(
+            "Начать выполнение действий?\n"
+            "Кнопки «Совершить действие», «Исправить действие» и «Сменить страну» у участников будут заблокированы, а список действий выведется по странам.",
+            reply_markup=confirm_kb("start_exec_yes", "cancel_inline"),
+        )
+    else:
+        await state.set_state(AdminStates.confirm_unlock_execution)
+        await message.answer(
+            "Действия сейчас заблокированы.\n"
+            "Разблокировать кнопки «Совершить действие», «Исправить действие» и «Сменить страну» у участников без начала нового хода?",
+            reply_markup=confirm_kb("unlock_exec_yes", "cancel_inline"),
+        )
 
 
 @router.callback_query(AdminStates.confirm_start_execution, F.data == "start_exec_yes")
@@ -1779,6 +1789,21 @@ async def cb_confirm_start_execution(callback: CallbackQuery, state: FSMContext)
         msg_text = f"{user_ref} – {r['country_name']}\n{r['action_text']}"
         await callback.message.answer(msg_text)
         await asyncio.sleep(0.05)
+
+
+@router.callback_query(AdminStates.confirm_unlock_execution, F.data == "unlock_exec_yes")
+async def cb_confirm_unlock_execution(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_admin_user(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    set_setting("turn_locked", "0")
+    await state.clear()
+
+    await callback.message.edit_text(
+        "Кнопки участников («Совершить действие», «Исправить действие», «Сменить страну») разблокированы без начала нового хода."
+    )
+    await callback.answer()
 
 
 @router.message(F.text == "Новый ход")
