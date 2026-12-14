@@ -1,0 +1,1288 @@
+import asyncio
+import logging
+import os
+import secrets
+import sqlite3
+import string
+import subprocess
+import sys
+from typing import Optional
+
+try:
+    from aiogram import Bot, Dispatcher, F, Router
+    from aiogram.enums import ChatMemberStatus
+    from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+    from aiogram.filters import CommandStart
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.state import State, StatesGroup
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from aiogram.types import (
+        CallbackQuery,
+        InlineKeyboardButton,
+        InlineKeyboardMarkup,
+        KeyboardButton,
+        Message,
+        ReplyKeyboardMarkup,
+        ReplyKeyboardRemove,
+    )
+except ImportError:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "aiogram>=3.4.1"])
+    from aiogram import Bot, Dispatcher, F, Router
+    from aiogram.enums import ChatMemberStatus
+    from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+    from aiogram.filters import CommandStart
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.state import State, StatesGroup
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from aiogram.types import (
+        CallbackQuery,
+        InlineKeyboardButton,
+        InlineKeyboardMarkup,
+        KeyboardButton,
+        Message,
+        ReplyKeyboardMarkup,
+        ReplyKeyboardRemove,
+    )
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9223033346:AAEBSZcH7LTWw461w7wWa2WWyWjlndNP10s")
+OWNER_ADMIN_ID = 1260292972
+INITIAL_ADMIN_PASSWORD = "ChangeMe_VPI_2026!"
+
+REQUIRED_CHATS = [
+    {
+        "title": "Новости в Зигазаврии + OER",
+        "chat_id": "@NovostiViboryZZ",
+        "url": "https://t.me/NovostiViboryZZ",
+    },
+]
+
+DB_PATH = "vpi_bot.db"
+
+logging.basicConfig(level=logging.INFO)
+router = Router()
+
+
+def is_owner(user_id: int) -> bool:
+    return user_id == OWNER_ADMIN_ID
+
+
+def get_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db() -> None:
+    with get_db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS countries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                full_name TEXT,
+                role TEXT DEFAULT NULL,
+                country_id INTEGER DEFAULT NULL,
+                is_banned INTEGER DEFAULT 0,
+                changed_country_this_turn INTEGER DEFAULT 0,
+                acted_this_turn INTEGER DEFAULT 0,
+                FOREIGN KEY (country_id) REFERENCES countries(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER UNIQUE NOT NULL,
+                country_id INTEGER NOT NULL,
+                action_text TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+                FOREIGN KEY (country_id) REFERENCES countries(id) ON DELETE CASCADE
+            );
+            """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('admin_password', ?)",
+            (INITIAL_ADMIN_PASSWORD,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('turn_locked', '0')"
+        )
+        # Гарантируем, что чужие аккаунты не имеют роли 'admin'
+        conn.execute(
+            "UPDATE users SET role = NULL WHERE role = 'admin' AND user_id != ?",
+            (OWNER_ADMIN_ID,),
+        )
+
+
+def get_setting(key: str) -> str:
+    with get_db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else ""
+
+
+def set_setting(key: str, value: str) -> None:
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+
+def is_turn_locked() -> bool:
+    return get_setting("turn_locked") == "1"
+
+
+def upsert_user_basic(user_id: int, username: Optional[str], full_name: str) -> sqlite3.Row:
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO users (user_id, username, full_name)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                full_name = excluded.full_name
+            """,
+            (user_id, username, full_name),
+        )
+        if is_owner(user_id):
+            conn.execute(
+                "UPDATE users SET role = 'admin', country_id = NULL, is_banned = 0 WHERE user_id = ?",
+                (user_id,),
+            )
+        else:
+            conn.execute(
+                "UPDATE users SET role = NULL WHERE user_id = ? AND role = 'admin'",
+                (user_id,),
+            )
+        return conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+
+
+def get_user(user_id: int) -> Optional[sqlite3.Row]:
+    with get_db() as conn:
+        return conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+
+
+def get_country_name(country_id: Optional[int]) -> Optional[str]:
+    if country_id is None:
+        return None
+    with get_db() as conn:
+        row = conn.execute("SELECT name FROM countries WHERE id = ?", (country_id,)).fetchone()
+        return row["name"] if row else None
+
+
+def get_all_countries() -> list[sqlite3.Row]:
+    with get_db() as conn:
+        return conn.execute("SELECT * FROM countries ORDER BY id ASC").fetchall()
+
+
+def format_user_ref(user_row: sqlite3.Row) -> str:
+    uid = user_row["user_id"]
+    uname = user_row["username"]
+    if uname:
+        return f"{uid} (@{uname})"
+    return f"{uid}"
+
+
+class AuthStates(StatesGroup):
+    confirm_initial_country = State()
+
+
+class ParticipantStates(StatesGroup):
+    confirm_change_country = State()
+    waiting_action_text = State()
+    waiting_edit_text = State()
+    confirm_edit_text = State()
+
+
+class AdminStates(StatesGroup):
+    waiting_new_country_name = State()
+    confirm_new_country = State()
+    waiting_rename_country_text = State()
+    confirm_rename_country = State()
+    confirm_delete_country = State()
+    waiting_ban_id = State()
+    confirm_ban = State()
+    waiting_unban_id = State()
+    confirm_unban = State()
+    confirm_start_execution = State()
+    confirm_new_turn = State()
+    confirm_reset_password = State()
+
+
+def role_choice_kb(user_id: int) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text="Участник", callback_data="role:participant")]]
+    if is_owner(user_id):
+        rows.append([InlineKeyboardButton(text="Администратор", callback_data="role:admin")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def countries_inline_kb(prefix: str) -> InlineKeyboardMarkup:
+    countries = get_all_countries()
+    buttons = [
+        [InlineKeyboardButton(text=c["name"], callback_data=f"{prefix}:{c['id']}")]
+        for c in countries
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def confirm_kb(
+    yes_cb: str,
+    no_cb: str,
+    yes_text: str = "Подтвердить",
+    no_text: str = "Отмена",
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=yes_text, callback_data=yes_cb),
+                InlineKeyboardButton(text=no_text, callback_data=no_cb),
+            ]
+        ]
+    )
+
+
+def participant_menu_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="Совершить действие"), KeyboardButton(text="Исправить действие")],
+            [KeyboardButton(text="Сменить страну"), KeyboardButton(text="Мой профиль")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def admin_menu_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="Начать выполнять действия"), KeyboardButton(text="Новый ход")],
+            [KeyboardButton(text="Создать страну"), KeyboardButton(text="Изменить страну")],
+            [KeyboardButton(text="Удалить страну"), KeyboardButton(text="Просмотреть пользователей")],
+            [KeyboardButton(text="Заблокировать участника"), KeyboardButton(text="Разблокировать участника")],
+            [KeyboardButton(text="Сбросить пароль"), KeyboardButton(text="Мой профиль")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+async def check_subscriptions(bot: Bot, user_id: int) -> tuple[bool, list[dict]]:
+    missing = []
+    allowed_statuses = {
+        ChatMemberStatus.MEMBER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.CREATOR,
+    }
+    for chat in REQUIRED_CHATS:
+        try:
+            member = await bot.get_chat_member(chat["chat_id"], user_id)
+            if member.status not in allowed_statuses:
+                missing.append(chat)
+        except (TelegramBadRequest, TelegramForbiddenError) as e:
+            logging.warning(f"Не удалось проверить подписку на {chat['chat_id']}: {e}")
+            missing.append(chat)
+    return len(missing) == 0, missing
+
+
+def subscription_kb(missing_chats: list[dict]) -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton(text=f"Подписаться: {c['title']}", url=c["url"])]
+        for c in missing_chats
+    ]
+    buttons.append([InlineKeyboardButton(text="Проверить подписку", callback_data="check_subs")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def send_reply(target: Message | CallbackQuery, text: str, reply_markup=None, parse_mode: Optional[str] = None) -> None:
+    if isinstance(target, CallbackQuery):
+        if target.message:
+            await target.message.answer(text, reply_markup=reply_markup, parse_mode=parse_mode)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=reply_markup, parse_mode=parse_mode)
+
+
+async def ensure_access(
+    bot: Bot,
+    user_id: int,
+    reply_target: Message | CallbackQuery,
+    require_role: Optional[str] = None,
+) -> Optional[sqlite3.Row]:
+    if require_role == "admin":
+        if not is_owner(user_id):
+            await send_reply(reply_target, "Доступ к панели администратора разрешён только владельцу.")
+            return None
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (user_id, role, country_id, is_banned)
+                VALUES (?, 'admin', NULL, 0)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    role = 'admin',
+                    country_id = NULL,
+                    is_banned = 0
+                """,
+                (user_id,),
+            )
+        return get_user(user_id)
+
+    user = get_user(user_id)
+    if not user:
+        await send_reply(reply_target, "Нажмите /start для начала работы.")
+        return None
+
+    if user["is_banned"] and not is_owner(user_id):
+        await send_reply(reply_target, "Вы заблокированы администратором и не можете пользоваться ботом.")
+        return None
+
+    if require_role and user["role"] != require_role:
+        await send_reply(reply_target, "У вас нет доступа к этому разделу. Нажмите /start для авторизации.")
+        return None
+
+    if user["role"] == "participant" and user["country_id"] is None:
+        countries = get_all_countries()
+        if not countries:
+            await send_reply(
+                reply_target,
+                "Ваша страна была удалена, а список стран пока пуст. Ожидайте добавления стран администратором.",
+            )
+            return None
+
+        await send_reply(
+            reply_target,
+            "Ваша страна была удалена администратором. Выберите новую страну из списка ниже, чтобы продолжить:",
+            reply_markup=countries_inline_kb("force_country"),
+        )
+        return None
+
+    return user
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
+    await state.clear()
+    user = upsert_user_basic(
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.full_name,
+    )
+
+    if user["is_banned"] and not is_owner(message.from_user.id):
+        await message.answer("Вы заблокированы администратором и не можете пользоваться ботом.")
+        return
+
+    ok, missing = await check_subscriptions(bot, message.from_user.id)
+    if not ok:
+        await message.answer(
+            "Для доступа к боту необходимо быть участником чата и канала проекта.\n"
+            "Подпишитесь по ссылкам ниже и нажмите «Проверить подписку»:",
+            reply_markup=subscription_kb(missing),
+        )
+        return
+
+    if is_owner(message.from_user.id):
+        await message.answer("Вы авторизованы как Администратор (владелец).", reply_markup=admin_menu_kb())
+        return
+
+    if user["role"] == "participant":
+        if user["country_id"] is None:
+            countries = get_all_countries()
+            if countries:
+                await message.answer(
+                    "Выберите вашу игровую страну из списка:",
+                    reply_markup=countries_inline_kb("force_country"),
+                )
+            else:
+                await message.answer("Список стран пока пуст. Ожидайте, пока администратор добавит страны.")
+            return
+        country_name = get_country_name(user["country_id"])
+        await message.answer(
+            f"Вы авторизованы как Участник (Страна: {country_name}).",
+            reply_markup=participant_menu_kb(),
+        )
+        return
+
+    await message.answer(
+        "Проверка пройдена! Выберите вашу роль:",
+        reply_markup=role_choice_kb(message.from_user.id),
+    )
+
+
+@router.callback_query(F.data == "check_subs")
+async def cb_check_subs(callback: CallbackQuery, bot: Bot) -> None:
+    ok, _ = await check_subscriptions(bot, callback.from_user.id)
+    if not ok:
+        await callback.answer("Подписка найдена не на все ресурсы!", show_alert=True)
+        return
+    await callback.message.edit_text(
+        "Подписка подтверждена! Выберите вашу роль:",
+        reply_markup=role_choice_kb(callback.from_user.id),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "role:participant")
+async def cb_role_participant(callback: CallbackQuery) -> None:
+    user = get_user(callback.from_user.id)
+    if user and user["is_banned"] and not is_owner(callback.from_user.id):
+        await callback.answer("Вы заблокированы.", show_alert=True)
+        return
+
+    countries = get_all_countries()
+    if not countries:
+        await callback.message.edit_text(
+            "Список стран пока не сформирован администратором. Попробуйте позже."
+        )
+        await callback.answer()
+        return
+
+    await callback.message.edit_text(
+        "Выберите вашу игровую страну из списка:",
+        reply_markup=countries_inline_kb("init_country"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("init_country:"))
+async def cb_init_country(callback: CallbackQuery, state: FSMContext) -> None:
+    country_id = int(callback.data.split(":")[1])
+    country_name = get_country_name(country_id)
+    if not country_name:
+        await callback.answer("Эта страна больше не существует.", show_alert=True)
+        return
+
+    await state.update_data(selected_country_id=country_id)
+    await state.set_state(AuthStates.confirm_initial_country)
+    await callback.message.edit_text(
+        f"Вы выбрали страну: <b>{country_name}</b>.\nПодтвердить выбор?",
+        parse_mode="HTML",
+        reply_markup=confirm_kb("init_country_confirm", "role:participant", "Подтвердить", "Сменить страну"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(AuthStates.confirm_initial_country, F.data == "init_country_confirm")
+async def cb_init_country_confirm(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    country_id = data.get("selected_country_id")
+    country_name = get_country_name(country_id)
+    if not country_name:
+        await state.clear()
+        await callback.message.edit_text("Страна была удалена. Выберите заново через /start.")
+        await callback.answer()
+        return
+
+    role_val = "admin" if is_owner(callback.from_user.id) else "participant"
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE users
+            SET role = ?, country_id = ?, changed_country_this_turn = 0
+            WHERE user_id = ?
+            """,
+            (role_val, country_id, callback.from_user.id),
+        )
+    await state.clear()
+    await callback.message.edit_text(f"Авторизация завершена! Ваша страна: <b>{country_name}</b>.", parse_mode="HTML")
+    await callback.message.answer(
+        "Меню открыто:",
+        reply_markup=admin_menu_kb() if is_owner(callback.from_user.id) else participant_menu_kb(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "role:admin")
+async def cb_role_admin(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Доступ к роли администратора есть только у владельца.", show_alert=True)
+        return
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET role = 'admin', country_id = NULL WHERE user_id = ?",
+            (callback.from_user.id,),
+        )
+    await state.clear()
+    await callback.message.edit_text("Вы авторизованы как Администратор.")
+    await callback.message.answer("Панель администратора:", reply_markup=admin_menu_kb())
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("force_country:"))
+async def cb_force_country(callback: CallbackQuery) -> None:
+    country_id = int(callback.data.split(":")[1])
+    country_name = get_country_name(country_id)
+    if not country_name:
+        await callback.answer("Страна не найдена.", show_alert=True)
+        return
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET country_id = ? WHERE user_id = ?",
+            (country_id, callback.from_user.id),
+        )
+    await callback.message.edit_text(f"Новая страна закреплена за вами: <b>{country_name}</b>.", parse_mode="HTML")
+    await callback.message.answer("Меню участника разблокировано:", reply_markup=participant_menu_kb())
+    await callback.answer()
+
+
+@router.message(F.text == "Мой профиль")
+async def show_profile(message: Message, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message)
+    if not user:
+        return
+
+    role_label = "Администратор" if (user["role"] == "admin" and is_owner(user["user_id"])) else "Участник"
+    country_label = "—" if role_label == "Администратор" else (get_country_name(user["country_id"]) or "Не выбрана")
+    await message.answer(
+        f"Ваш профиль:\n{role_label} – {format_user_ref(user)} – {country_label}"
+    )
+
+
+@router.message(F.text == "Сменить страну")
+async def participant_change_country(message: Message, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="participant")
+    if not user:
+        return
+
+    if is_turn_locked():
+        await message.answer("Администратор уже начал выполнение действий. Смена страны заблокирована до нового хода.")
+        return
+
+    if user["changed_country_this_turn"]:
+        await message.answer("Вы уже меняли страну в этом ходе. Повторная смена будет доступна после начала нового хода.")
+        return
+
+    countries = [c for c in get_all_countries() if c["id"] != user["country_id"]]
+    if not countries:
+        await message.answer("Других доступных стран в списке сейчас нет.")
+        return
+
+    buttons = [
+        [InlineKeyboardButton(text=c["name"], callback_data=f"chg_country:{c['id']}")]
+        for c in countries
+    ]
+    await message.answer(
+        "Выберите новую страну из списка:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+
+
+@router.callback_query(F.data.startswith("chg_country:"))
+async def cb_participant_change_country(callback: CallbackQuery, state: FSMContext) -> None:
+    if is_turn_locked():
+        await callback.answer("Ход закрыт администратором.", show_alert=True)
+        return
+
+    country_id = int(callback.data.split(":")[1])
+    country_name = get_country_name(country_id)
+    if not country_name:
+        await callback.answer("Страна не найдена.", show_alert=True)
+        return
+
+    await state.update_data(new_country_id=country_id)
+    await state.set_state(ParticipantStates.confirm_change_country)
+    await callback.message.edit_text(
+        f"Сменить страну на <b>{country_name}</b>? (Доступно только 1 раз за ход)",
+        parse_mode="HTML",
+        reply_markup=confirm_kb("chg_country_yes", "cancel_inline"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(ParticipantStates.confirm_change_country, F.data == "chg_country_yes")
+async def cb_participant_change_country_confirm(callback: CallbackQuery, state: FSMContext) -> None:
+    if is_turn_locked():
+        await state.clear()
+        await callback.message.edit_text("Ход уже закрыт администратором.")
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    new_country_id = data.get("new_country_id")
+    country_name = get_country_name(new_country_id)
+    if not country_name:
+        await state.clear()
+        await callback.message.edit_text("Страна была удалена.")
+        await callback.answer()
+        return
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE users
+            SET country_id = ?, changed_country_this_turn = 1
+            WHERE user_id = ?
+            """,
+            (new_country_id, callback.from_user.id),
+        )
+        conn.execute(
+            "UPDATE actions SET country_id = ? WHERE user_id = ?",
+            (new_country_id, callback.from_user.id),
+        )
+
+    await state.clear()
+    await callback.message.edit_text(f"Страна успешно изменена на <b>{country_name}</b>.", parse_mode="HTML")
+    await callback.answer()
+
+
+@router.message(F.text == "Совершить действие")
+async def participant_make_action(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="participant")
+    if not user:
+        return
+
+    if is_turn_locked():
+        await message.answer("Администратор уже начал выполнение действий. Ввод заблокирован до нового хода.")
+        return
+
+    if user["acted_this_turn"]:
+        await message.answer(
+            "Вы уже совершили действие в этом ходе. Повторное нажатие заблокировано.\n"
+            "Если нужно поправить текст, используйте кнопку «Исправить действие»."
+        )
+        return
+
+    await state.set_state(ParticipantStates.waiting_action_text)
+    await message.answer(
+        "Введите текст действия для вашей страны одним сообщением (максимум 4000 символов):"
+    )
+
+
+@router.message(ParticipantStates.waiting_action_text)
+async def process_participant_action(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="participant")
+    if not user:
+        await state.clear()
+        return
+
+    if is_turn_locked():
+        await state.clear()
+        await message.answer("Администратор уже закрыл приём действий в этом ходе.")
+        return
+
+    if user["acted_this_turn"]:
+        await state.clear()
+        await message.answer("Действие за этот ход уже записано.")
+        return
+
+    if not message.text:
+        await message.answer("Пожалуйста, отправьте действие в текстовом формате.")
+        return
+
+    text = message.text.strip()
+    if len(text) > 4000:
+        await message.answer(
+            f"Превышен лимит символов ({len(text)} из 4000). Сократите текст и отправьте заново:"
+        )
+        return
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO actions (user_id, country_id, action_text)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                country_id = excluded.country_id,
+                action_text = excluded.action_text
+            """,
+            (user["user_id"], user["country_id"], text),
+        )
+        conn.execute(
+            "UPDATE users SET acted_this_turn = 1 WHERE user_id = ?",
+            (user["user_id"],),
+        )
+
+    await state.clear()
+    await message.answer(
+        "Ваше действие принято и записано! Последующие сообщения не учитываются до следующего хода.",
+        reply_markup=participant_menu_kb(),
+    )
+
+
+@router.message(F.text == "Исправить действие")
+async def participant_edit_action(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="participant")
+    if not user:
+        return
+
+    if is_turn_locked():
+        await message.answer("Нельзя исправить действие: администратор уже нажал «Начать выполнять действия».")
+        return
+
+    with get_db() as conn:
+        action_row = conn.execute(
+            "SELECT action_text FROM actions WHERE user_id = ?", (user["user_id"],)
+        ).fetchone()
+
+    if not action_row:
+        await message.answer("Вы ещё не совершили действие в этом ходе. Сначала нажмите «Совершить действие».")
+        return
+
+    await state.set_state(ParticipantStates.waiting_edit_text)
+    await message.answer(
+        f"Текущий текст вашего действия:\n\n{action_row['action_text']}\n\n"
+        "Отправьте новый текст действия (до 4000 символов):"
+    )
+
+
+@router.message(ParticipantStates.waiting_edit_text)
+async def process_participant_edit_text(message: Message, state: FSMContext) -> None:
+    if is_turn_locked():
+        await state.clear()
+        await message.answer("Администратор уже закрыл приём действий. Исправление невозможно.")
+        return
+
+    if not message.text:
+        await message.answer("Пожалуйста, отправьте новый текст действия в текстовом формате.")
+        return
+
+    new_text = message.text.strip()
+    if len(new_text) > 4000:
+        await message.answer(
+            f"Превышен лимит символов ({len(new_text)} из 4000). Сократите текст и отправьте заново:"
+        )
+        return
+
+    await state.update_data(edited_action_text=new_text)
+    await state.set_state(ParticipantStates.confirm_edit_text)
+    await message.answer(
+        f"Новый текст действия:\n\n{new_text}\n\nПодтвердить замену?",
+        reply_markup=confirm_kb("edit_action_yes", "cancel_inline"),
+    )
+
+
+@router.callback_query(ParticipantStates.confirm_edit_text, F.data == "edit_action_yes")
+async def cb_confirm_edit_action(callback: CallbackQuery, state: FSMContext) -> None:
+    if is_turn_locked():
+        await state.clear()
+        await callback.message.edit_text("Администратор уже закрыл ход. Изменения не сохранены.")
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    new_text = data.get("edited_action_text")
+    user = get_user(callback.from_user.id)
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE actions SET action_text = ?, country_id = ? WHERE user_id = ?",
+            (new_text, user["country_id"], callback.from_user.id),
+        )
+
+    await state.clear()
+    await callback.message.edit_text("Текст вашего действия успешно обновлён!")
+    await callback.answer()
+
+
+@router.message(F.text == "Сбросить пароль")
+async def admin_reset_password_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
+    if not user:
+        return
+
+    await state.set_state(AdminStates.confirm_reset_password)
+    await message.answer(
+        "Вы уверены, что хотите сбросить пароль администраторов?\n"
+        "Все посторонние администраторские сессии будут удалены, а пароль перегенерирован.",
+        reply_markup=confirm_kb("reset_pwd_yes", "cancel_inline"),
+    )
+
+
+@router.callback_query(AdminStates.confirm_reset_password, F.data == "reset_pwd_yes")
+async def cb_admin_reset_password(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    alphabet = string.ascii_letters + string.digits
+    new_password = "".join(secrets.choice(alphabet) for _ in range(14))
+    set_setting("admin_password", new_password)
+
+    with get_db() as conn:
+        conn.execute("UPDATE users SET role = NULL WHERE role = 'admin' AND user_id != ?", (OWNER_ADMIN_ID,))
+        conn.execute("UPDATE users SET role = 'admin', country_id = NULL WHERE user_id = ?", (OWNER_ADMIN_ID,))
+
+    await state.clear()
+    await callback.message.edit_text(
+        f"Пароль сброшен и обновлён! Админ-панель остаётся доступна только владельцу ({OWNER_ADMIN_ID}).\n\n"
+        f"Новый пароль:\n<code>{new_password}</code>",
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(F.text == "Создать страну")
+async def admin_create_country(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
+    if not user:
+        return
+
+    await state.set_state(AdminStates.waiting_new_country_name)
+    await message.answer("Введите название новой страны:")
+
+
+@router.message(AdminStates.waiting_new_country_name)
+async def process_new_country_name(message: Message, state: FSMContext) -> None:
+    if not message.text or not message.text.strip():
+        await message.answer("Название не может быть пустым. Введите название страны:")
+        return
+
+    name = message.text.strip()
+    await state.update_data(new_country_name=name)
+    await state.set_state(AdminStates.confirm_new_country)
+    await message.answer(
+        f"Создать страну <b>{name}</b>?",
+        parse_mode="HTML",
+        reply_markup=confirm_kb("create_country_yes", "cancel_inline"),
+    )
+
+
+@router.callback_query(AdminStates.confirm_new_country, F.data == "create_country_yes")
+async def cb_confirm_create_country(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    name = data.get("new_country_name")
+    try:
+        with get_db() as conn:
+            conn.execute("INSERT INTO countries (name) VALUES (?)", (name,))
+        await callback.message.edit_text(f"Страна <b>{name}</b> добавлена в список.", parse_mode="HTML")
+    except sqlite3.IntegrityError:
+        await callback.message.edit_text(f"Страна «{name}» уже существует в списке.")
+    await state.clear()
+    await callback.answer()
+
+
+@router.message(F.text == "Изменить страну")
+async def admin_edit_country(message: Message, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
+    if not user:
+        return
+
+    countries = get_all_countries()
+    if not countries:
+        await message.answer("Список стран пуст.")
+        return
+
+    await message.answer(
+        "Выберите страну, которую хотите переименовать:",
+        reply_markup=countries_inline_kb("adm_edit_c"),
+    )
+
+
+@router.callback_query(F.data.startswith("adm_edit_c:"))
+async def cb_adm_edit_country_select(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    country_id = int(callback.data.split(":")[1])
+    old_name = get_country_name(country_id)
+    if not old_name:
+        await callback.answer("Страна не найдена.", show_alert=True)
+        return
+
+    await state.update_data(edit_country_id=country_id, old_country_name=old_name)
+    await state.set_state(AdminStates.waiting_rename_country_text)
+    await callback.message.edit_text(f"Введите новое название для страны <b>{old_name}</b>:", parse_mode="HTML")
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_rename_country_text)
+async def process_rename_country_text(message: Message, state: FSMContext) -> None:
+    if not message.text or not message.text.strip():
+        await message.answer("Введите корректное название:")
+        return
+
+    new_name = message.text.strip()
+    data = await state.get_data()
+    old_name = data.get("old_country_name")
+    await state.update_data(new_country_name=new_name)
+    await state.set_state(AdminStates.confirm_rename_country)
+    await message.answer(
+        f"Изменить название <b>{old_name}</b> → <b>{new_name}</b>?",
+        parse_mode="HTML",
+        reply_markup=confirm_kb("rename_country_yes", "cancel_inline"),
+    )
+
+
+@router.callback_query(AdminStates.confirm_rename_country, F.data == "rename_country_yes")
+async def cb_confirm_rename_country(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    country_id = data.get("edit_country_id")
+    new_name = data.get("new_country_name")
+
+    try:
+        with get_db() as conn:
+            conn.execute("UPDATE countries SET name = ? WHERE id = ?", (new_name, country_id))
+        await callback.message.edit_text(
+            f"Название страны обновлено на <b>{new_name}</b> (профили участников обновлены автоматически).",
+            parse_mode="HTML",
+        )
+    except sqlite3.IntegrityError:
+        await callback.message.edit_text(f"Страна с названием «{new_name}» уже существует.")
+    await state.clear()
+    await callback.answer()
+
+
+@router.message(F.text == "Удалить страну")
+async def admin_delete_country(message: Message, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
+    if not user:
+        return
+
+    countries = get_all_countries()
+    if not countries:
+        await message.answer("Список стран пуст.")
+        return
+
+    await message.answer(
+        "Выберите страну для удаления:",
+        reply_markup=countries_inline_kb("adm_del_c"),
+    )
+
+
+@router.callback_query(F.data.startswith("adm_del_c:"))
+async def cb_adm_delete_country_select(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    country_id = int(callback.data.split(":")[1])
+    name = get_country_name(country_id)
+    if not name:
+        await callback.answer("Страна не найдена.", show_alert=True)
+        return
+
+    await state.update_data(del_country_id=country_id, del_country_name=name)
+    await state.set_state(AdminStates.confirm_delete_country)
+    await callback.message.edit_text(
+        f"Удалить страну <b>{name}</b>?\n"
+        "У всех участников этой страны очистится профиль, и им потребуется выбрать новую страну.",
+        parse_mode="HTML",
+        reply_markup=confirm_kb("del_country_yes", "cancel_inline"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(AdminStates.confirm_delete_country, F.data == "del_country_yes")
+async def cb_confirm_delete_country(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    country_id = data.get("del_country_id")
+    name = data.get("del_country_name")
+
+    with get_db() as conn:
+        affected_users = conn.execute(
+            "SELECT user_id FROM users WHERE country_id = ? AND role = 'participant'",
+            (country_id,),
+        ).fetchall()
+        conn.execute("UPDATE users SET country_id = NULL WHERE country_id = ?", (country_id,))
+        conn.execute("DELETE FROM actions WHERE country_id = ?", (country_id,))
+        conn.execute("DELETE FROM countries WHERE id = ?", (country_id,))
+
+    await state.clear()
+    await callback.message.edit_text(f"Страна <b>{name}</b> удалена.", parse_mode="HTML")
+    await callback.answer()
+
+    remaining_countries = get_all_countries()
+    for row in affected_users:
+        try:
+            if remaining_countries:
+                await bot.send_message(
+                    row["user_id"],
+                    f"Ваша страна ({name}) была удалена администратором.\n"
+                    "В принудительном порядке выберите новую страну для продолжения игры:",
+                    reply_markup=countries_inline_kb("force_country"),
+                )
+            else:
+                await bot.send_message(
+                    row["user_id"],
+                    f"Ваша страна ({name}) была удалена администратором. Ожидайте добавления новых стран.",
+                )
+        except Exception:
+            pass
+
+
+@router.message(F.text == "Просмотреть пользователей")
+async def admin_view_users(message: Message, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
+    if not user:
+        return
+
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT u.*, c.name AS country_name
+            FROM users u
+            LEFT JOIN countries c ON u.country_id = c.id
+            WHERE u.role IS NOT NULL OR u.is_banned = 1
+            ORDER BY u.user_id ASC
+            """
+        ).fetchall()
+
+    if not rows:
+        await message.answer("Авторизованных пользователей пока нет.")
+        return
+
+    lines = ["Список профилей пользователей:\n"]
+    for r in rows:
+        role_str = "Администратор" if (r["role"] == "admin" and is_owner(r["user_id"])) else "Участник"
+        country_str = "—" if role_str == "Администратор" else (r["country_name"] or "Не выбрана")
+        ban_mark = " [ЗАБЛОКИРОВАН]" if r["is_banned"] else ""
+        lines.append(f"{role_str} - {format_user_ref(r)} – {country_str}{ban_mark}")
+
+    full_text = "\n".join(lines)
+    for i in range(0, len(full_text), 4000):
+        await message.answer(full_text[i : i + 4000])
+
+
+@router.message(F.text == "Заблокировать участника")
+async def admin_ban_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
+    if not user:
+        return
+
+    await state.set_state(AdminStates.waiting_ban_id)
+    await message.answer("Введите Telegram ID участника, которого нужно заблокировать:")
+
+
+@router.message(AdminStates.waiting_ban_id)
+async def process_ban_id(message: Message, state: FSMContext) -> None:
+    if not message.text or not message.text.strip().isdigit():
+        await message.answer("ID должен состоять из цифр. Введите корректный Telegram ID:")
+        return
+
+    target_id = int(message.text.strip())
+    if is_owner(target_id):
+        await message.answer("Нельзя заблокировать владельца бота.")
+        return
+
+    await state.update_data(target_user_id=target_id)
+    await state.set_state(AdminStates.confirm_ban)
+    await message.answer(
+        f"Заблокировать пользователя с ID <code>{target_id}</code>?",
+        parse_mode="HTML",
+        reply_markup=confirm_kb("ban_user_yes", "cancel_inline"),
+    )
+
+
+@router.callback_query(AdminStates.confirm_ban, F.data == "ban_user_yes")
+async def cb_confirm_ban(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    target_id = data.get("target_user_id")
+    if is_owner(target_id):
+        await state.clear()
+        await callback.message.edit_text("Нельзя заблокировать владельца бота.")
+        await callback.answer()
+        return
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO users (user_id, is_banned) VALUES (?, 1)
+            ON CONFLICT(user_id) DO UPDATE SET is_banned = 1
+            """,
+            (target_id,),
+        )
+
+    await state.clear()
+    await callback.message.edit_text(f"Пользователь <code>{target_id}</code> заблокирован.", parse_mode="HTML")
+    await callback.answer()
+
+
+@router.message(F.text == "Разблокировать участника")
+async def admin_unban_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
+    if not user:
+        return
+
+    await state.set_state(AdminStates.waiting_unban_id)
+    await message.answer("Введите Telegram ID участника, которого нужно разблокировать:")
+
+
+@router.message(AdminStates.waiting_unban_id)
+async def process_unban_id(message: Message, state: FSMContext) -> None:
+    if not message.text or not message.text.strip().isdigit():
+        await message.answer("ID должен состоять из цифр. Введите корректный Telegram ID:")
+        return
+
+    target_id = int(message.text.strip())
+    await state.update_data(target_user_id=target_id)
+    await state.set_state(AdminStates.confirm_unban)
+    await message.answer(
+        f"Разблокировать пользователя с ID <code>{target_id}</code>?",
+        parse_mode="HTML",
+        reply_markup=confirm_kb("unban_user_yes", "cancel_inline"),
+    )
+
+
+@router.callback_query(AdminStates.confirm_unban, F.data == "unban_user_yes")
+async def cb_confirm_unban(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    target_id = data.get("target_user_id")
+
+    with get_db() as conn:
+        conn.execute("UPDATE users SET is_banned = 0 WHERE user_id = ?", (target_id,))
+
+    await state.clear()
+    await callback.message.edit_text(f"Пользователь <code>{target_id}</code> разблокирован.", parse_mode="HTML")
+    await callback.answer()
+
+
+@router.message(F.text == "Начать выполнять действия")
+async def admin_start_execution_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
+    if not user:
+        return
+
+    await state.set_state(AdminStates.confirm_start_execution)
+    await message.answer(
+        "Начать выполнение действий?\n"
+        "Кнопки «Совершить действие», «Исправить действие» и «Сменить страну» у участников будут заблокированы до нажатия «Новый ход», а список действий выведется по странам.",
+        reply_markup=confirm_kb("start_exec_yes", "cancel_inline"),
+    )
+
+
+@router.callback_query(AdminStates.confirm_start_execution, F.data == "start_exec_yes")
+async def cb_confirm_start_execution(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    set_setting("turn_locked", "1")
+    await state.clear()
+
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT a.action_text, c.name AS country_name, c.id AS country_id,
+                   u.user_id, u.username
+            FROM actions a
+            JOIN countries c ON a.country_id = c.id
+            JOIN users u ON a.user_id = u.user_id
+            ORDER BY c.id ASC, a.id ASC
+            """
+        ).fetchall()
+
+    await callback.message.edit_text(
+        "Приём действий закрыт! Кнопки участников заблокированы.\nНиже приведён список действий по странам:"
+    )
+    await callback.answer()
+
+    if not rows:
+        await callback.message.answer("В этом ходе участники не отправили ни одного действия.")
+        return
+
+    for r in rows:
+        user_ref = f"{r['user_id']} (@{r['username']})" if r["username"] else f"{r['user_id']}"
+        msg_text = f"{user_ref} – {r['country_name']}\n{r['action_text']}"
+        await callback.message.answer(msg_text)
+        await asyncio.sleep(0.05)
+
+
+@router.message(F.text == "Новый ход")
+async def admin_new_turn_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
+    if not user:
+        return
+
+    await state.set_state(AdminStates.confirm_new_turn)
+    await message.answer(
+        "Объявить новый ход?\n"
+        "Все текущие действия участников будут полностью очищены, а кнопки действий и смены страны разблокируются.",
+        reply_markup=confirm_kb("new_turn_yes", "cancel_inline"),
+    )
+
+
+@router.callback_query(AdminStates.confirm_new_turn, F.data == "new_turn_yes")
+async def cb_confirm_new_turn(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+
+    with get_db() as conn:
+        conn.execute("DELETE FROM actions")
+        conn.execute("UPDATE users SET acted_this_turn = 0, changed_country_this_turn = 0")
+    set_setting("turn_locked", "0")
+
+    await state.clear()
+    await callback.message.edit_text(
+        "Новый ход начат! Список действий очищен, участники снова могут выбирать страну и совершать действия."
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "cancel_inline")
+async def cb_cancel_inline(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.message.edit_text("Действие отменено.")
+    await callback.answer()
+
+
+@router.message()
+async def fallback_handler(message: Message, bot: Bot) -> None:
+    user = get_user(message.from_user.id)
+    if user and user["is_banned"] and not is_owner(message.from_user.id):
+        await message.answer("Вы заблокированы администратором и не можете пользоваться ботом.")
+        return
+
+    if user and user["role"] == "participant" and user["country_id"] is None:
+        await ensure_access(bot, message.from_user.id, message, require_role="participant")
+        return
+
+    if is_owner(message.from_user.id):
+        await message.answer("Выберите действие на клавиатуре администратора:", reply_markup=admin_menu_kb())
+        return
+
+    if user and user["role"] == "participant":
+        if user["acted_this_turn"] and not is_turn_locked():
+            await message.answer(
+                "Ваше действие в этом ходе уже принято. Последующие сообщения не учитываются до следующего хода.",
+                reply_markup=participant_menu_kb(),
+            )
+        else:
+            await message.answer("Используйте кнопки меню для управления ходом.", reply_markup=participant_menu_kb())
+        return
+
+    await message.answer("Нажмите /start для входа в бота.", reply_markup=ReplyKeyboardRemove())
+
+
+async def main() -> None:
+    init_db()
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(router)
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
