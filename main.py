@@ -454,7 +454,7 @@ def participant_menu_kb() -> ReplyKeyboardMarkup:
 def admin_menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="Действия игроков"), KeyboardButton(text="Новый ход")],
+            [KeyboardButton(text="Начать действия"), KeyboardButton(text="Новый ход")],
             [KeyboardButton(text="Создать страну"), KeyboardButton(text="Изменить страну")],
             [KeyboardButton(text="Удалить страну"), KeyboardButton(text="Список юзеров")],
             [KeyboardButton(text="Забанить игрока"), KeyboardButton(text="Разбанить игрока")],
@@ -462,17 +462,6 @@ def admin_menu_kb() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="Удалить админа"), KeyboardButton(text="Мой профиль")],
         ],
         resize_keyboard=True,
-    )
-
-
-def player_actions_inline_kb() -> InlineKeyboardMarkup:
-    third_label = "Разблокировать кнопки" if is_turn_locked() else "Начать выполнять"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Просмотреть", callback_data="pa:view_all")],
-            [InlineKeyboardButton(text="Просмотреть сходивших", callback_data="pa:view_acted")],
-            [InlineKeyboardButton(text=third_label, callback_data="pa:toggle_exec")],
-        ]
     )
 
 
@@ -941,7 +930,7 @@ async def participant_edit_action(message: Message, state: FSMContext, bot: Bot)
         return
 
     if is_turn_locked():
-        await message.answer("Нельзя исправить действие: администратор уже начал выполнение действий.")
+        await message.answer("Нельзя исправить действие: администратор уже нажал «Начать действия».")
         return
 
     with get_db() as conn:
@@ -1743,118 +1732,26 @@ async def cb_confirm_delete_user(callback: CallbackQuery, state: FSMContext) -> 
     await callback.answer()
 
 
-@router.message(F.text == "Действия игроков")
-async def admin_player_actions_menu(message: Message, state: FSMContext, bot: Bot) -> None:
+@router.message(F.text == "Начать действия")
+async def admin_start_execution_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
     user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
     if not user:
         return
 
-    await state.clear()
-    status_text = "заблокированы" if is_turn_locked() else "разблокированы"
-    await message.answer(
-        f"Управление действиями игроков (кнопки участников сейчас <b>{status_text}</b>).\nВыберите действие:",
-        parse_mode="HTML",
-        reply_markup=player_actions_inline_kb(),
-    )
-
-
-@router.callback_query(F.data == "pa:view_all")
-async def cb_pa_view_all(callback: CallbackQuery) -> None:
-    if not is_admin_user(callback.from_user.id, callback.from_user.username):
-        await callback.answer("Недостаточно прав.", show_alert=True)
-        return
-
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT a.action_text, c.name AS country_name, c.id AS country_id,
-                   u.user_id, u.username
-            FROM actions a
-            JOIN countries c ON a.country_id = c.id
-            JOIN users u ON a.user_id = u.user_id
-            ORDER BY c.id ASC, a.id ASC
-            """
-        ).fetchall()
-
-    await callback.answer()
-
-    if not rows:
-        await callback.message.answer("В этом ходе участники ещё не отправили ни одного действия.")
-        return
-
-    await callback.message.answer("Список действий участников по странам:")
-    for r in rows:
-        user_ref = f"{r['user_id']} (@{r['username']})" if r["username"] else f"{r['user_id']}"
-        msg_text = f"{user_ref} – {r['country_name']}\n{r['action_text']}"
-        await callback.message.answer(msg_text)
-        await asyncio.sleep(0.05)
-
-
-@router.callback_query(F.data == "pa:view_acted")
-async def cb_pa_view_acted(callback: CallbackQuery, bot: Bot) -> None:
-    if not is_admin_user(callback.from_user.id, callback.from_user.username):
-        await callback.answer("Недостаточно прав.", show_alert=True)
-        return
-
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT u.user_id, u.username, u.full_name, c.name AS country_name
-            FROM actions a
-            JOIN users u ON a.user_id = u.user_id
-            LEFT JOIN countries c ON a.country_id = c.id
-            ORDER BY c.id ASC, a.id ASC
-            """
-        ).fetchall()
-
-    await callback.answer()
-
-    if not rows:
-        await callback.message.answer("В этом ходе ещё никто из участников не сходил.")
-        return
-
-    lines = ["Список сходивших участников:\n"]
-    for idx, r in enumerate(rows, start=1):
-        uid = r["user_id"]
-        uname = r["username"]
-        fname = r["full_name"]
-        if not uname:
-            fetched_u, fetched_f = await sync_user_tg_info(bot, uid)
-            if fetched_u:
-                uname = fetched_u
-            if fetched_f:
-                fname = fetched_f
-
-        tag = f"@{uname}" if uname else (f"{fname} (ID: {uid})" if fname else f"ID: {uid}")
-        country_str = r["country_name"] or "Без страны"
-        lines.append(f"{idx}. {tag} – {country_str}")
-
-    full_text = "\n".join(lines)
-    for i in range(0, len(full_text), 4000):
-        await callback.message.answer(full_text[i : i + 4000])
-
-
-@router.callback_query(F.data == "pa:toggle_exec")
-async def cb_pa_toggle_exec(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin_user(callback.from_user.id, callback.from_user.username):
-        await callback.answer("Недостаточно прав.", show_alert=True)
-        return
-
     if not is_turn_locked():
         await state.set_state(AdminStates.confirm_start_execution)
-        await callback.message.edit_text(
+        await message.answer(
             "Начать выполнение действий?\n"
             "Кнопки «Совершить действие», «Исправить действие» и «Сменить страну» у участников будут заблокированы, а список действий выведется по странам.",
             reply_markup=confirm_kb("start_exec_yes", "cancel_inline"),
         )
     else:
         await state.set_state(AdminStates.confirm_unlock_execution)
-        await callback.message.edit_text(
+        await message.answer(
             "Действия сейчас заблокированы.\n"
             "Разблокировать кнопки «Совершить действие», «Исправить действие» и «Сменить страну» у участников без начала нового хода?",
             reply_markup=confirm_kb("unlock_exec_yes", "cancel_inline"),
         )
-    await callback.answer()
 
 
 @router.callback_query(AdminStates.confirm_start_execution, F.data == "start_exec_yes")
