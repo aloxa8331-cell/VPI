@@ -103,6 +103,35 @@ def is_username_banned(username: Optional[str]) -> bool:
         return row is not None
 
 
+async def sync_user_tg_info(bot: Bot, user_id: int) -> tuple[Optional[str], Optional[str]]:
+    try:
+        chat = await bot.get_chat(user_id)
+        uname = chat.username
+        fname_parts = [p for p in (chat.first_name, chat.last_name) if p]
+        fname = " ".join(fname_parts) if fname_parts else (chat.title or None)
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (user_id, username, full_name)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = COALESCE(excluded.username, users.username),
+                    full_name = COALESCE(excluded.full_name, users.full_name)
+                """,
+                (user_id, uname, fname),
+            )
+        return uname, fname
+    except Exception as e:
+        logging.warning(f"Не удалось получить данные профиля TG для {user_id}: {e}")
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT username, full_name FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row:
+                return row["username"], row["full_name"]
+        return None, None
+
+
 def init_db() -> None:
     with get_db() as conn:
         conn.executescript(
@@ -259,6 +288,9 @@ def format_user_ref(user_row: sqlite3.Row) -> str:
     uname = user_row["username"]
     if uname:
         return f"{uid} (@{uname})"
+    fname = user_row["full_name"] if "full_name" in user_row.keys() else None
+    if fname:
+        return f"{uid} ({fname})"
     return f"{uid}"
 
 
@@ -287,9 +319,10 @@ class AdminStates(StatesGroup):
     confirm_delete_user = State()
     waiting_add_admin_id = State()
     confirm_add_admin = State()
+    waiting_remove_admin_id = State()
+    confirm_remove_admin = State()
     confirm_start_execution = State()
     confirm_new_turn = State()
-    confirm_reset_admins = State()
 
 
 def role_choice_kb(user_id: int) -> InlineKeyboardMarkup:
@@ -342,8 +375,7 @@ def admin_menu_kb() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="Удалить страну"), KeyboardButton(text="Просмотреть пользователей")],
             [KeyboardButton(text="Заблокировать участника"), KeyboardButton(text="Разблокировать участника")],
             [KeyboardButton(text="Удалить пользователя"), KeyboardButton(text="Добавить администратора")],
-            [KeyboardButton(text="Просмотреть администраторов"), KeyboardButton(text="Сбросить всех админов")],
-            [KeyboardButton(text="Мой профиль")],
+            [KeyboardButton(text="Удалить админа"), KeyboardButton(text="Мой профиль")],
         ],
         resize_keyboard=True,
     )
@@ -412,17 +444,21 @@ async def ensure_access(
         if not is_admin_id(user_id):
             await send_reply(reply_target, "Доступ к панели администратора разрешён только администраторам.")
             return None
+        uname = reply_target.from_user.username if reply_target.from_user else None
+        fname = reply_target.from_user.full_name if reply_target.from_user else None
         with get_db() as conn:
             conn.execute(
                 """
-                INSERT INTO users (user_id, role, country_id, is_banned)
-                VALUES (?, 'admin', NULL, 0)
+                INSERT INTO users (user_id, username, full_name, role, country_id, is_banned)
+                VALUES (?, ?, ?, 'admin', NULL, 0)
                 ON CONFLICT(user_id) DO UPDATE SET
+                    username = COALESCE(excluded.username, users.username),
+                    full_name = COALESCE(excluded.full_name, users.full_name),
                     role = 'admin',
                     country_id = NULL,
                     is_banned = 0
                 """,
-                (user_id,),
+                (user_id, uname, fname),
             )
         return get_user(user_id)
 
@@ -888,7 +924,7 @@ async def admin_add_admin_prompt(message: Message, state: FSMContext, bot: Bot) 
 
 
 @router.message(AdminStates.waiting_add_admin_id)
-async def process_add_admin_id(message: Message, state: FSMContext) -> None:
+async def process_add_admin_id(message: Message, state: FSMContext, bot: Bot) -> None:
     if not is_admin_id(message.from_user.id):
         await state.clear()
         await message.answer("Недостаточно прав.")
@@ -899,10 +935,13 @@ async def process_add_admin_id(message: Message, state: FSMContext) -> None:
         return
 
     target_id = int(message.text.strip())
+    uname, fname = await sync_user_tg_info(bot, target_id)
+    extra = f" (@{uname})" if uname else (f" ({fname})" if fname else "")
+
     await state.update_data(new_admin_id=target_id)
     await state.set_state(AdminStates.confirm_add_admin)
     await message.answer(
-        f"Добавить пользователя с ID <code>{target_id}</code> в администраторы?",
+        f"Добавить пользователя с ID <code>{target_id}</code>{extra} в администраторы?",
         parse_mode="HTML",
         reply_markup=confirm_kb("add_admin_yes", "cancel_inline"),
     )
@@ -922,6 +961,8 @@ async def cb_confirm_add_admin(callback: CallbackQuery, state: FSMContext, bot: 
         await callback.answer()
         return
 
+    uname, fname = await sync_user_tg_info(bot, target_id)
+
     with get_db() as conn:
         conn.execute(
             "INSERT OR IGNORE INTO admins (user_id, added_by) VALUES (?, ?)",
@@ -929,20 +970,23 @@ async def cb_confirm_add_admin(callback: CallbackQuery, state: FSMContext, bot: 
         )
         conn.execute(
             """
-            INSERT INTO users (user_id, role, country_id, is_banned)
-            VALUES (?, 'admin', NULL, 0)
+            INSERT INTO users (user_id, username, full_name, role, country_id, is_banned)
+            VALUES (?, ?, ?, 'admin', NULL, 0)
             ON CONFLICT(user_id) DO UPDATE SET
+                username = COALESCE(excluded.username, users.username),
+                full_name = COALESCE(excluded.full_name, users.full_name),
                 role = 'admin',
                 country_id = NULL,
                 is_banned = 0
             """,
-            (target_id,),
+            (target_id, uname, fname),
         )
         conn.execute("DELETE FROM actions WHERE user_id = ?", (target_id,))
 
     await state.clear()
+    extra = f" (@{uname})" if uname else (f" ({fname})" if fname else "")
     await callback.message.edit_text(
-        f"Пользователь <code>{target_id}</code> добавлен в администраторы.",
+        f"Пользователь <code>{target_id}</code>{extra} добавлен в администраторы.",
         parse_mode="HTML",
     )
     await callback.answer()
@@ -956,102 +1000,80 @@ async def cb_confirm_add_admin(callback: CallbackQuery, state: FSMContext, bot: 
         pass
 
 
-@router.message(F.text == "Просмотреть администраторов")
-async def admin_view_admins(message: Message, bot: Bot) -> None:
+@router.message(F.text == "Удалить админа")
+async def admin_remove_admin_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
     user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
     if not user:
         return
 
-    with get_db() as conn:
-        admin_rows = conn.execute(
-            """
-            SELECT a.user_id, a.added_by, u.username, u.full_name
-            FROM admins a
-            LEFT JOIN users u ON a.user_id = u.user_id
-            ORDER BY a.user_id ASC
-            """
-        ).fetchall()
+    await state.set_state(AdminStates.waiting_remove_admin_id)
+    await message.answer("Введите Telegram ID администратора, которого нужно снять с должности:")
 
-    if not admin_rows:
-        await message.answer("Список администраторов пуст.")
+
+@router.message(AdminStates.waiting_remove_admin_id)
+async def process_remove_admin_id(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not is_admin_id(message.from_user.id):
+        await state.clear()
+        await message.answer("Недостаточно прав.")
         return
 
-    lines = ["Список администраторов:\n"]
-    for r in admin_rows:
-        uid = r["user_id"]
-        tag = " (владелец)" if uid == OWNER_ADMIN_ID else ""
-        uname = f" (@{r['username']})" if r["username"] else ""
-        lines.append(f"Администратор - {uid}{uname}{tag}")
-
-    full_text = "\n".join(lines)
-    for i in range(0, len(full_text), 4000):
-        await message.answer(full_text[i : i + 4000])
-
-
-@router.message(F.text == "Сбросить всех админов")
-async def admin_reset_all_admins_prompt(message: Message, state: FSMContext, bot: Bot) -> None:
-    user = await ensure_access(bot, message.from_user.id, message, require_role="admin")
-    if not user:
+    if not message.text or not message.text.strip().isdigit():
+        await message.answer("ID должен состоять из цифр. Введите корректный Telegram ID:")
         return
 
-    await state.set_state(AdminStates.confirm_reset_admins)
+    target_id = int(message.text.strip())
+    if target_id == OWNER_ADMIN_ID:
+        await message.answer("Нельзя снять владельца бота.")
+        return
+
+    uname, fname = await sync_user_tg_info(bot, target_id)
+    extra = f" (@{uname})" if uname else (f" ({fname})" if fname else "")
+
+    await state.update_data(remove_admin_id=target_id)
+    await state.set_state(AdminStates.confirm_remove_admin)
     await message.answer(
-        f"Сбросить всех администраторов, кроме владельца (<code>{OWNER_ADMIN_ID}</code>)?\n"
-        "Все остальные администраторы лишатся прав администратора.",
+        f"Снять права администратора у пользователя <code>{target_id}</code>{extra}?",
         parse_mode="HTML",
-        reply_markup=confirm_kb("reset_admins_yes", "cancel_inline"),
+        reply_markup=confirm_kb("remove_admin_yes", "cancel_inline"),
     )
 
 
-@router.callback_query(AdminStates.confirm_reset_admins, F.data == "reset_admins_yes")
-async def cb_confirm_reset_all_admins(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+@router.callback_query(AdminStates.confirm_remove_admin, F.data == "remove_admin_yes")
+async def cb_confirm_remove_admin(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if not is_admin_id(callback.from_user.id):
         await callback.answer("Недостаточно прав.", show_alert=True)
         return
 
-    with get_db() as conn:
-        removed_rows = conn.execute(
-            "SELECT user_id FROM admins WHERE user_id != ?", (OWNER_ADMIN_ID,)
-        ).fetchall()
-        removed_ids = [r["user_id"] for r in removed_rows]
+    data = await state.get_data()
+    target_id = data.get("remove_admin_id")
+    if not target_id or target_id == OWNER_ADMIN_ID:
+        await state.clear()
+        await callback.message.edit_text("Нельзя снять владельца бота.")
+        await callback.answer()
+        return
 
-        conn.execute("DELETE FROM admins WHERE user_id != ?", (OWNER_ADMIN_ID,))
+    with get_db() as conn:
+        conn.execute("DELETE FROM admins WHERE user_id = ?", (target_id,))
         conn.execute(
-            "INSERT OR IGNORE INTO admins (user_id, added_by) VALUES (?, ?)",
-            (OWNER_ADMIN_ID, OWNER_ADMIN_ID),
-        )
-        conn.execute(
-            "UPDATE users SET role = NULL WHERE role = 'admin' AND user_id != ?",
-            (OWNER_ADMIN_ID,),
-        )
-        conn.execute(
-            """
-            INSERT INTO users (user_id, role, country_id, is_banned)
-            VALUES (?, 'admin', NULL, 0)
-            ON CONFLICT(user_id) DO UPDATE SET
-                role = 'admin',
-                country_id = NULL,
-                is_banned = 0
-            """,
-            (OWNER_ADMIN_ID,),
+            "UPDATE users SET role = NULL WHERE user_id = ? AND role = 'admin'",
+            (target_id,),
         )
 
     await state.clear()
     await callback.message.edit_text(
-        f"Все администраторы, кроме <code>{OWNER_ADMIN_ID}</code>, сброшены.",
+        f"Права администратора у пользователя <code>{target_id}</code> сняты.",
         parse_mode="HTML",
     )
     await callback.answer()
 
-    for uid in removed_ids:
-        try:
-            await bot.send_message(
-                uid,
-                "Ваши права администратора были сброшены. Нажмите /start для входа.",
-                reply_markup=ReplyKeyboardRemove(),
-            )
-        except Exception:
-            pass
+    try:
+        await bot.send_message(
+            target_id,
+            "Ваши права администратора были сняты. Нажмите /start для входа.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+    except Exception:
+        pass
 
 
 @router.message(F.text == "Создать страну")
@@ -1263,7 +1285,11 @@ async def admin_view_users(message: Message, bot: Bot) -> None:
         return
 
     with get_db() as conn:
-        rows = conn.execute(
+        admin_id_rows = conn.execute("SELECT user_id FROM admins").fetchall()
+        admin_ids = {r["user_id"] for r in admin_id_rows}
+        admin_ids.add(OWNER_ADMIN_ID)
+
+        user_rows = conn.execute(
             """
             SELECT u.*, c.name AS country_name
             FROM users u
@@ -1273,18 +1299,38 @@ async def admin_view_users(message: Message, bot: Bot) -> None:
             """
         ).fetchall()
 
-    if not rows:
-        await message.answer("Авторизованных пользователей пока нет.")
+    users_by_id = {r["user_id"]: r for r in user_rows}
+    all_ids_ordered = list(dict.fromkeys(list(admin_ids) + [r["user_id"] for r in user_rows]))
+
+    if not all_ids_ordered:
+        await message.answer("Пользователей пока нет.")
         return
 
-    lines = ["Список профилей пользователей:\n"]
-    for r in rows:
-        is_adm = (r["role"] == "admin") or is_admin_id(r["user_id"])
-        role_str = "Администратор" if is_adm else "Участник"
-        country_str = "—" if is_adm else (r["country_name"] or "Не выбрана")
-        ban_mark = " [ЗАБЛОКИРОВАН]" if check_user_banned(r, r["username"]) else ""
-        lines.append(f"{role_str} - {format_user_ref(r)} – {country_str}{ban_mark}")
+    admin_lines = []
+    regular_lines = []
 
+    for uid in all_ids_ordered:
+        urow = users_by_id.get(uid)
+        uname = urow["username"] if urow else None
+        fname = urow["full_name"] if urow else None
+        if not uname:
+            fetched_uname, fetched_fname = await sync_user_tg_info(bot, uid)
+            if fetched_uname:
+                uname = fetched_uname
+            if fetched_fname:
+                fname = fetched_fname
+
+        ref = f"{uid} (@{uname})" if uname else (f"{uid} ({fname})" if fname else f"{uid}")
+
+        if uid in admin_ids:
+            owner_tag = " (владелец)" if uid == OWNER_ADMIN_ID else ""
+            admin_lines.append(f"Администратор - {ref} – —{owner_tag}")
+        elif urow:
+            country_str = urow["country_name"] or "Не выбрана"
+            ban_mark = " [ЗАБЛОКИРОВАН]" if check_user_banned(urow, uname) else ""
+            regular_lines.append(f"Участник - {ref} – {country_str}{ban_mark}")
+
+    lines = ["Список пользователей:\n"] + admin_lines + regular_lines
     full_text = "\n".join(lines)
     for i in range(0, len(full_text), 4000):
         await message.answer(full_text[i : i + 4000])
@@ -1445,7 +1491,9 @@ async def process_delete_user_input(message: Message, state: FSMContext) -> None
             urow = conn.execute(
                 "SELECT user_id, username FROM users WHERE user_id = ?", (target_id,)
             ).fetchone()
-        label = f"ID <code>{target_id}</code>" + (f" (<code>@{urow['username']}</code>)" if urow and urow["username"] else "")
+        label = f"ID <code>{target_id}</code>" + (
+            f" (<code>@{urow['username']}</code>)" if urow and urow["username"] else ""
+        )
         await state.update_data(del_mode="id", del_user_id=target_id, del_username=None)
     else:
         uname = normalize_username(raw)
