@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import sqlite3
@@ -18,6 +19,8 @@ try:
         CallbackQuery,
         InlineKeyboardButton,
         InlineKeyboardMarkup,
+        InputMediaDocument,
+        InputMediaPhoto,
         KeyboardButton,
         Message,
         ReplyKeyboardMarkup,
@@ -36,6 +39,8 @@ except ImportError:
         CallbackQuery,
         InlineKeyboardButton,
         InlineKeyboardMarkup,
+        InputMediaDocument,
+        InputMediaPhoto,
         KeyboardButton,
         Message,
         ReplyKeyboardMarkup,
@@ -58,6 +63,9 @@ DB_PATH = "vpi_bot.db"
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
+
+# Буфер для сбора медиа-альбомов (несколько скриншотов + текст в одном сообщении)
+MEDIA_GROUP_BUFFER: dict[tuple[int, str], dict] = {}
 
 
 def get_db() -> sqlite3.Connection:
@@ -250,13 +258,24 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER UNIQUE NOT NULL,
                 country_id INTEGER NOT NULL,
-                action_text TEXT NOT NULL,
+                action_text TEXT NOT NULL DEFAULT '',
+                media_json TEXT NOT NULL DEFAULT '[]',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
                 FOREIGN KEY (country_id) REFERENCES countries(id) ON DELETE CASCADE
             );
             """
         )
+
+        # Безопасная миграция для уже существующей БД без колонки media_json
+        cols = [
+            r["name"] for r in conn.execute("PRAGMA table_info(actions)").fetchall()
+        ]
+        if "media_json" not in cols:
+            conn.execute(
+                "ALTER TABLE actions ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'"
+            )
+
         conn.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES ('turn_locked', '0')"
         )
@@ -375,6 +394,110 @@ def format_user_ref(user_row: sqlite3.Row) -> str:
     if fname:
         return f"{uid} ({fname})"
     return f"{uid}"
+
+
+def extract_media_item(message: Message) -> Optional[dict]:
+    """Извлекает скриншот (фото или изображение-документ) из сообщения."""
+    if message.photo:
+        return {"type": "photo", "file_id": message.photo[-1].file_id}
+    if (
+        message.document
+        and message.document.mime_type
+        and message.document.mime_type.startswith("image/")
+    ):
+        return {"type": "document", "file_id": message.document.file_id}
+    return None
+
+
+def parse_media_json(raw: Optional[str]) -> list[dict]:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return data
+    except Exception:
+        pass
+    return []
+
+
+async def send_action_bundle(
+    bot: Bot,
+    chat_id: int,
+    header_text: str,
+    action_text: str,
+    media_items: list[dict],
+    reply_markup=None,
+) -> None:
+    """
+    Отправляет ход (заголовок + текст + все прикреплённые скриншоты)
+    одним сообщением или медиа-альбомом.
+    """
+    body = action_text.strip()
+    full_text = f"{header_text}\n{body}" if body else header_text
+
+    if not media_items:
+        if len(full_text) <= 4096:
+            await bot.send_message(chat_id, full_text, reply_markup=reply_markup)
+        else:
+            for i in range(0, len(full_text), 4000):
+                rm = reply_markup if i + 4000 >= len(full_text) else None
+                await bot.send_message(chat_id, full_text[i : i + 4000], reply_markup=rm)
+        return
+
+    # Лимит подписи к медиа в Telegram — 1024 символа
+    fits_in_caption = len(full_text) <= 1024
+    caption_to_use = full_text if fits_in_caption else header_text
+
+    # Telegram ограничивает один media_group до 10 вложений
+    chunks = [media_items[i : i + 10] for i in range(0, len(media_items), 10)]
+
+    for chunk_idx, chunk in enumerate(chunks):
+        if len(chunk) == 1:
+            item = chunk[0]
+            cap = caption_to_use if chunk_idx == 0 else None
+            rm = reply_markup if (chunk_idx == len(chunks) - 1 and fits_in_caption) else None
+            if item["type"] == "photo":
+                await bot.send_photo(
+                    chat_id,
+                    photo=item["file_id"],
+                    caption=cap,
+                    reply_markup=rm,
+                )
+            else:
+                await bot.send_document(
+                    chat_id,
+                    document=item["file_id"],
+                    caption=cap,
+                    reply_markup=rm,
+                )
+        else:
+            # В альбоме нельзя смешивать photo и document — приводим к единому типу группы при необходимости
+            has_docs = any(m["type"] == "document" for m in chunk)
+            media_group = []
+            for idx, item in enumerate(chunk):
+                cap = caption_to_use if (chunk_idx == 0 and idx == 0) else None
+                if has_docs:
+                    media_group.append(
+                        InputMediaDocument(media=item["file_id"], caption=cap)
+                    )
+                else:
+                    media_group.append(
+                        InputMediaPhoto(media=item["file_id"], caption=cap)
+                    )
+            await bot.send_media_group(chat_id, media=media_group)
+
+    # Если текст не поместился в лимит caption (1024) или к альбому нужно прикрепить inline-кнопки
+    if not fits_in_caption:
+        for i in range(0, len(body), 4000):
+            rm = reply_markup if i + 4000 >= len(body) else None
+            await bot.send_message(chat_id, body[i : i + 4000], reply_markup=rm)
+    elif reply_markup is not None and len(chunks[-1]) > 1:
+        await bot.send_message(
+            chat_id,
+            "Подтвердить изменение хода?",
+            reply_markup=reply_markup,
+        )
 
 
 class AuthStates(StatesGroup):
@@ -849,31 +972,13 @@ async def cb_participant_change_country_confirm(callback: CallbackQuery, state: 
     await callback.answer()
 
 
-@router.message(F.text == "Совершить действие")
-async def participant_make_action(message: Message, state: FSMContext, bot: Bot) -> None:
-    user = await ensure_access(bot, message.from_user.id, message, require_role="participant")
-    if not user:
-        return
-
-    if is_turn_locked():
-        await message.answer("Администратор уже начал выполнение действий. Ввод заблокирован.")
-        return
-
-    if user["acted_this_turn"]:
-        await message.answer(
-            "Вы уже совершили действие в этом ходе. Повторное нажатие заблокировано.\n"
-            "Если нужно поправить текст, используйте кнопку «Исправить действие»."
-        )
-        return
-
-    await state.set_state(ParticipantStates.waiting_action_text)
-    await message.answer(
-        "Введите текст действия для вашей страны одним сообщением (максимум 4000 символов):"
-    )
-
-
-@router.message(ParticipantStates.waiting_action_text)
-async def process_participant_action(message: Message, state: FSMContext, bot: Bot) -> None:
+async def _finalize_participant_action(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    text: str,
+    media_items: list[dict],
+) -> None:
     user = await ensure_access(bot, message.from_user.id, message, require_role="participant")
     if not user:
         await state.clear()
@@ -889,27 +994,36 @@ async def process_participant_action(message: Message, state: FSMContext, bot: B
         await message.answer("Действие за этот ход уже записано.")
         return
 
-    if not message.text:
-        await message.answer("Пожалуйста, отправьте действие в текстовом формате.")
+    if not text and not media_items:
+        await message.answer(
+            "Пожалуйста, отправьте текст действия и/или прикрепите скриншоты (армии, карты и пр.) в одном сообщении."
+        )
         return
 
-    text = message.text.strip()
-    if len(text) > 4000:
+    max_len = 1024 if media_items else 4000
+    if len(text) > max_len:
         await message.answer(
-            f"Превышен лимит символов ({len(text)} из 4000). Сократите текст и отправьте заново:"
+            f"Превышен лимит символов ({len(text)} из {max_len}). Сократите текст и отправьте заново:"
+        )
+        return
+
+    if len(media_items) > 10:
+        await message.answer(
+            f"Прикреплено слишком много скриншотов ({len(media_items)} из 10). Отправьте до 10 скриншотов за раз:"
         )
         return
 
     with get_db() as conn:
         conn.execute(
             """
-            INSERT INTO actions (user_id, country_id, action_text)
-            VALUES (?, ?, ?)
+            INSERT INTO actions (user_id, country_id, action_text, media_json)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 country_id = excluded.country_id,
-                action_text = excluded.action_text
+                action_text = excluded.action_text,
+                media_json = excluded.media_json
             """,
-            (user["user_id"], user["country_id"], text),
+            (user["user_id"], user["country_id"], text, json.dumps(media_items, ensure_ascii=False)),
         )
         conn.execute(
             "UPDATE users SET acted_this_turn = 1 WHERE user_id = ?",
@@ -917,10 +1031,131 @@ async def process_participant_action(message: Message, state: FSMContext, bot: B
         )
 
     await state.clear()
+    media_note = f" (скриншотов: {len(media_items)})" if media_items else ""
     await message.answer(
-        "Ваше действие принято и записано! Последующие сообщения не учитываются до следующего хода.",
+        f"Ваше действие{media_note} принято и записано! Последующие сообщения не учитываются до следующего хода.",
         reply_markup=participant_menu_kb(),
     )
+
+
+async def _finalize_participant_edit(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    new_text: str,
+    media_items: list[dict],
+) -> None:
+    if is_turn_locked():
+        await state.clear()
+        await message.answer("Администратор уже закрыл приём действий. Исправление невозможно.")
+        return
+
+    if not new_text and not media_items:
+        await message.answer(
+            "Пожалуйста, отправьте новый текст действия и/или прикрепите скриншоты в одном сообщении."
+        )
+        return
+
+    max_len = 1024 if media_items else 4000
+    if len(new_text) > max_len:
+        await message.answer(
+            f"Превышен лимит символов ({len(new_text)} из {max_len}). Сократите текст и отправьте заново:"
+        )
+        return
+
+    if len(media_items) > 10:
+        await message.answer(
+            f"Прикреплено слишком много скриншотов ({len(media_items)} из 10). Отправьте до 10 скриншотов за раз:"
+        )
+        return
+
+    await state.update_data(edited_action_text=new_text, edited_media_items=media_items)
+    await state.set_state(ParticipantStates.confirm_edit_text)
+
+    await send_action_bundle(
+        bot=bot,
+        chat_id=message.chat.id,
+        header_text="Новый вариант вашего действия:",
+        action_text=new_text,
+        media_items=media_items,
+        reply_markup=confirm_kb("edit_action_yes", "cancel_inline"),
+    )
+
+
+async def _flush_media_group(
+    key: tuple[int, str],
+    state: FSMContext,
+    bot: Bot,
+    mode: str,
+) -> None:
+    await asyncio.sleep(0.8)
+    entry = MEDIA_GROUP_BUFFER.pop(key, None)
+    if not entry:
+        return
+
+    messages: list[Message] = sorted(entry["messages"], key=lambda m: m.message_id)
+    first_msg = messages[0]
+    text_parts = []
+    media_items = []
+
+    for m in messages:
+        if m.caption and m.caption.strip():
+            text_parts.append(m.caption.strip())
+        elif m.text and m.text.strip():
+            text_parts.append(m.text.strip())
+        item = extract_media_item(m)
+        if item:
+            media_items.append(item)
+
+    combined_text = "\n".join(text_parts).strip()
+
+    if mode == "create":
+        await _finalize_participant_action(first_msg, state, bot, combined_text, media_items)
+    else:
+        await _finalize_participant_edit(first_msg, state, bot, combined_text, media_items)
+
+
+@router.message(F.text == "Совершить действие")
+async def participant_make_action(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = await ensure_access(bot, message.from_user.id, message, require_role="participant")
+    if not user:
+        return
+
+    if is_turn_locked():
+        await message.answer("Администратор уже начал выполнение действий. Ввод заблокирован.")
+        return
+
+    if user["acted_this_turn"]:
+        await message.answer(
+            "Вы уже совершили действие в этом ходе. Повторное нажатие заблокировано.\n"
+            "Если нужно поправить текст или скриншоты, используйте кнопку «Исправить действие»."
+        )
+        return
+
+    await state.set_state(ParticipantStates.waiting_action_text)
+    await message.answer(
+        "Отправьте действие для вашей страны одним сообщением.\n"
+        "Вы можете написать текст и сразу прикрепить к нему скриншоты армии, экономики или карты (до 10 скриншотов в одном сообщении; лимит текста — до 1024 символов со скриншотами или до 4000 без них):"
+    )
+
+
+@router.message(ParticipantStates.waiting_action_text)
+async def process_participant_action(message: Message, state: FSMContext, bot: Bot) -> None:
+    if message.media_group_id:
+        key = (message.from_user.id, str(message.media_group_id))
+        if key not in MEDIA_GROUP_BUFFER:
+            MEDIA_GROUP_BUFFER[key] = {"messages": [message]}
+            asyncio.create_task(_flush_media_group(key, state, bot, mode="create"))
+        else:
+            MEDIA_GROUP_BUFFER[key]["messages"].append(message)
+        return
+
+    raw_text = (message.caption if message.caption is not None else message.text) or ""
+    text = raw_text.strip()
+    media_item = extract_media_item(message)
+    media_items = [media_item] if media_item else []
+
+    await _finalize_participant_action(message, state, bot, text, media_items)
 
 
 @router.message(F.text == "Исправить действие")
@@ -935,66 +1170,82 @@ async def participant_edit_action(message: Message, state: FSMContext, bot: Bot)
 
     with get_db() as conn:
         action_row = conn.execute(
-            "SELECT action_text FROM actions WHERE user_id = ?", (user["user_id"],)
+            "SELECT action_text, media_json FROM actions WHERE user_id = ?", (user["user_id"],)
         ).fetchone()
 
     if not action_row:
         await message.answer("Вы ещё не совершили действие в этом ходе. Сначала нажмите «Совершить действие».")
         return
 
+    media_items = parse_media_json(action_row["media_json"])
     await state.set_state(ParticipantStates.waiting_edit_text)
+
+    await send_action_bundle(
+        bot=bot,
+        chat_id=message.chat.id,
+        header_text="Текущее ваше действие:",
+        action_text=action_row["action_text"] or "(без текста)",
+        media_items=media_items,
+    )
     await message.answer(
-        f"Текущий текст вашего действия:\n\n{action_row['action_text']}\n\n"
-        "Отправьте новый текст действия (до 4000 символов):"
+        "Отправьте новый текст действия и/или прикрепите новые скриншоты одним сообщением (до 10 скриншотов; лимит текста — до 1024 символов со скриншотами или до 4000 без них):"
     )
 
 
 @router.message(ParticipantStates.waiting_edit_text)
-async def process_participant_edit_text(message: Message, state: FSMContext) -> None:
-    if is_turn_locked():
-        await state.clear()
-        await message.answer("Администратор уже закрыл приём действий. Исправление невозможно.")
+async def process_participant_edit_text(message: Message, state: FSMContext, bot: Bot) -> None:
+    if message.media_group_id:
+        key = (message.from_user.id, str(message.media_group_id))
+        if key not in MEDIA_GROUP_BUFFER:
+            MEDIA_GROUP_BUFFER[key] = {"messages": [message]}
+            asyncio.create_task(_flush_media_group(key, state, bot, mode="edit"))
+        else:
+            MEDIA_GROUP_BUFFER[key]["messages"].append(message)
         return
 
-    if not message.text:
-        await message.answer("Пожалуйста, отправьте новый текст действия в текстовом формате.")
-        return
+    raw_text = (message.caption if message.caption is not None else message.text) or ""
+    new_text = raw_text.strip()
+    media_item = extract_media_item(message)
+    media_items = [media_item] if media_item else []
 
-    new_text = message.text.strip()
-    if len(new_text) > 4000:
-        await message.answer(
-            f"Превышен лимит символов ({len(new_text)} из 4000). Сократите текст и отправьте заново:"
-        )
-        return
-
-    await state.update_data(edited_action_text=new_text)
-    await state.set_state(ParticipantStates.confirm_edit_text)
-    await message.answer(
-        f"Новый текст действия:\n\n{new_text}\n\nПодтвердить замену?",
-        reply_markup=confirm_kb("edit_action_yes", "cancel_inline"),
-    )
+    await _finalize_participant_edit(message, state, bot, new_text, media_items)
 
 
 @router.callback_query(ParticipantStates.confirm_edit_text, F.data == "edit_action_yes")
 async def cb_confirm_edit_action(callback: CallbackQuery, state: FSMContext) -> None:
     if is_turn_locked():
         await state.clear()
-        await callback.message.edit_text("Администратор уже закрыл приём действий. Изменения не сохранены.")
+        if callback.message:
+            if callback.message.text:
+                await callback.message.edit_text("Администратор уже закрыл приём действий. Изменения не сохранены.")
+            else:
+                await callback.message.answer("Администратор уже закрыл приём действий. Изменения не сохранены.")
         await callback.answer()
         return
 
     data = await state.get_data()
-    new_text = data.get("edited_action_text")
+    new_text = data.get("edited_action_text", "")
+    media_items = data.get("edited_media_items", [])
     user = get_user(callback.from_user.id)
 
     with get_db() as conn:
         conn.execute(
-            "UPDATE actions SET action_text = ?, country_id = ? WHERE user_id = ?",
-            (new_text, user["country_id"], callback.from_user.id),
+            "UPDATE actions SET action_text = ?, media_json = ?, country_id = ? WHERE user_id = ?",
+            (
+                new_text,
+                json.dumps(media_items, ensure_ascii=False),
+                user["country_id"],
+                callback.from_user.id,
+            ),
         )
 
     await state.clear()
-    await callback.message.edit_text("Текст вашего действия успешно обновлён!")
+    if callback.message:
+        if callback.message.text:
+            await callback.message.edit_text("Ваше действие успешно обновлено!")
+        else:
+            await callback.message.edit_reply_markup(reply_markup=None)
+            await callback.message.answer("Ваше действие успешно обновлено!")
     await callback.answer()
 
 
@@ -1755,7 +2006,7 @@ async def admin_start_execution_prompt(message: Message, state: FSMContext, bot:
 
 
 @router.callback_query(AdminStates.confirm_start_execution, F.data == "start_exec_yes")
-async def cb_confirm_start_execution(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_confirm_start_execution(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if not is_admin_user(callback.from_user.id, callback.from_user.username):
         await callback.answer("Недостаточно прав.", show_alert=True)
         return
@@ -1766,7 +2017,7 @@ async def cb_confirm_start_execution(callback: CallbackQuery, state: FSMContext)
     with get_db() as conn:
         rows = conn.execute(
             """
-            SELECT a.action_text, c.name AS country_name, c.id AS country_id,
+            SELECT a.action_text, a.media_json, c.name AS country_name, c.id AS country_id,
                    u.user_id, u.username
             FROM actions a
             JOIN countries c ON a.country_id = c.id
@@ -1786,9 +2037,16 @@ async def cb_confirm_start_execution(callback: CallbackQuery, state: FSMContext)
 
     for r in rows:
         user_ref = f"{r['user_id']} (@{r['username']})" if r["username"] else f"{r['user_id']}"
-        msg_text = f"{user_ref} – {r['country_name']}\n{r['action_text']}"
-        await callback.message.answer(msg_text)
-        await asyncio.sleep(0.05)
+        header = f"{user_ref} – {r['country_name']}"
+        media_items = parse_media_json(r["media_json"])
+        await send_action_bundle(
+            bot=bot,
+            chat_id=callback.message.chat.id,
+            header_text=header,
+            action_text=r["action_text"] or "",
+            media_items=media_items,
+        )
+        await asyncio.sleep(0.08)
 
 
 @router.callback_query(AdminStates.confirm_unlock_execution, F.data == "unlock_exec_yes")
@@ -1841,7 +2099,12 @@ async def cb_confirm_new_turn(callback: CallbackQuery, state: FSMContext) -> Non
 @router.callback_query(F.data == "cancel_inline")
 async def cb_cancel_inline(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    await callback.message.edit_text("Действие отменено.")
+    if callback.message:
+        if callback.message.text:
+            await callback.message.edit_text("Действие отменено.")
+        else:
+            await callback.message.edit_reply_markup(reply_markup=None)
+            await callback.message.answer("Действие отменено.")
     await callback.answer()
 
 
